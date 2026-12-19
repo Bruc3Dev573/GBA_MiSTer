@@ -332,6 +332,10 @@ always @(posedge clk_sys) begin : pausekey
 	else if (~old_state & joy[13]) btn_pause <= ~btn_pause;
 end
 
+// Pause button and "Pause when OSD is open" (driven in the VIDEO section, after the frame buffer)
+wire user_pause_req = (btn_pause | (status[5] & OSD_STATUS)) & ~status[27];
+reg  user_pause = 0;
+
 always @(posedge clk_sys) begin : ffwd
 	reg last_ffw;
 	reg ff_was_held;
@@ -357,7 +361,7 @@ always @(posedge clk_sys) begin : ffwd
 	end
 
 	fast_forward <= (joy[10] | ff_latch) & ~force_turbo & ~btn_pause;   // the Pause button also holds fast forward
-	pause <= force_pause | ((btn_pause | (status[5] & OSD_STATUS)) & ~status[27]); // pause from "sync to core", "pause in osd" or Pause button, but not if rewind capture is on
+	pause <= force_pause | user_pause; // pause from "sync to core", "pause in osd" or Pause button, but not if rewind capture is on
 	cpu_turbo <= ((status[16] & ~fast_forward) | force_turbo) & ~pause;
 end
 
@@ -987,6 +991,32 @@ end
 reg [17:0] vram[38400];
 always @(posedge clk_sys) if(pixel_we) vram[pixel_addr] <= pixel_data;
 always @(posedge CLK_VIDEO) rgb <= vram[px_addr];
+
+// The user pause starts once the GPU has written the last pixel of a frame, and a line later
+// for the 2x frame buffer, so the frozen picture is one whole frame. Started at once, it froze
+// the GPU mid-frame: the top of the new frame over the bottom of the last one, a torn picture
+// when something moved. If no frame ends within about 2.5 frames (display off), it starts
+// anyway. It ends at once.
+always @(posedge clk_sys) begin : pausealign
+	reg        frame_done;
+	reg [12:0] line_wait;
+	reg [21:0] timeout;
+
+	if (~user_pause_req) begin
+		user_pause <= 0;
+		frame_done <= 0;
+		timeout    <= 0;
+	end
+	else if (~user_pause) begin
+		timeout <= timeout + 1'd1;
+		if (pixel_we && pixel_addr == 16'd38399) begin
+			frame_done <= 1;
+			line_wait  <= 0;
+		end
+		else if (frame_done) line_wait <= line_wait + 1'd1;
+		if ((frame_done && &line_wait) || &timeout) user_pause <= 1;
+	end
+end
 
 wire [15:0] px_addr;
 reg  [17:0] rgb;
